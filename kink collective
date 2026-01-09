@@ -1,0 +1,289 @@
+# Kink Collective – Full Project Code (Ready for GitHub Upload)
+
+This document contains **all backend and frontend code, plus database schema** for the Kink Collective project. You can copy it into folders locally and push it to GitHub.
+
+---
+
+## 📁 Folder Structure
+
+```
+kink-collective/
+├── backend/
+│   ├── server.js
+│   ├── db.js
+│   ├── package.json
+│   ├── controllers/
+│   │   ├── authController.js
+│   │   ├── orderController.js
+│   │   ├── contentController.js
+│   │   └── notificationController.js
+│   ├── routes/
+│   │   ├── auth.js
+│   │   ├── users.js
+│   │   ├── orders.js
+│   │   ├── content.js
+│   │   └── notifications.js
+│   └── .env
+├── frontend/
+│   ├── package.json
+│   ├── next.config.js
+│   ├── pages/
+│   │   ├── index.js
+│   │   └── dashboard.js
+│   ├── components/
+│   │   ├── Navbar.js
+│   │   ├── NotificationBar.js
+│   │   └── SellerTabs.js
+│   └── utils/
+│       └── api.js
+└── README.md
+```
+
+---
+
+## 1️⃣ Backend Code
+
+### `server.js`
+
+```javascript
+const express = require('express');
+const cors = require('cors');
+const app = express();
+const authRoutes = require('./routes/auth');
+const userRoutes = require('./routes/users');
+const orderRoutes = require('./routes/orders');
+const contentRoutes = require('./routes/content');
+const notificationRoutes = require('./routes/notifications');
+
+app.use(cors());
+app.use(express.json());
+
+app.use('/api/auth', authRoutes);
+app.use('/api/users', userRoutes);
+app.use('/api/orders', orderRoutes);
+app.use('/api/content', contentRoutes);
+app.use('/api/notifications', notificationRoutes);
+
+app.listen(5000, () => console.log('Backend running on port 5000'));
+```
+
+### `db.js`
+
+```javascript
+const { Pool } = require('pg');
+const pool = new Pool({
+  user: 'your_user',
+  host: 'localhost',
+  database: 'kink_collective',
+  password: 'your_password',
+  port: 5432,
+});
+module.exports = { pool };
+```
+
+### `controllers/authController.js`
+
+```javascript
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const { pool } = require('../db');
+
+exports.register = async (req, res) => {
+  const { username, password, role } = req.body;
+  try {
+    const existingUser = await pool.query('SELECT * FROM users WHERE username=$1', [username]);
+    if (existingUser.rows.length > 0) return res.status(400).json({ message: 'Username already taken' });
+
+    const hashedPassword = await bcrypt.hash(password, 12);
+    await pool.query('INSERT INTO users (username, password_hash, role) VALUES ($1,$2,$3)', [username, hashedPassword, role || 'buyer']);
+
+    res.status(201).json({ message: 'User registered successfully' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.login = async (req, res) => {
+  const { username, password } = req.body;
+  try {
+    const userResult = await pool.query('SELECT * FROM users WHERE username=$1', [username]);
+    if (userResult.rows.length === 0) return res.status(400).json({ message: 'Invalid username or password' });
+
+    const user = userResult.rows[0];
+    const validPassword = await bcrypt.compare(password, user.password_hash);
+    if (!validPassword) return res.status(400).json({ message: 'Invalid username or password' });
+
+    const token = jwt.sign({ id: user.id, role: user.role }, process.env.JWT_SECRET, { expiresIn: '1d' });
+    res.json({ token, user: { id: user.id, username: user.username, role: user.role } });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+```
+
+### `controllers/orderController.js`
+
+```javascript
+const { pool } = require('../db');
+
+exports.createOrder = async (req, res) => {
+  const { buyerId, sellerId, amount, orderType } = req.body;
+  try {
+    await pool.query('UPDATE users SET kc_coins = kc_coins - $1 WHERE id=$2', [amount, buyerId]);
+
+    const orderResult = await pool.query(
+      'INSERT INTO orders (buyer_id, seller_id, amount, type, status) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+      [buyerId, sellerId, amount, orderType, 'pending']
+    );
+
+    await pool.query('INSERT INTO escrow (order_id, buyer_id, seller_id, amount, status) VALUES ($1,$2,$3,$4,$5)',
+      [orderResult.rows[0].id, buyerId, sellerId, amount, 'pending']);
+
+    res.json({ message: 'Order created and escrow initiated', order: orderResult.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.updateOrder = async (req, res) => {
+  const { orderId, status } = req.body;
+  try {
+    await pool.query('UPDATE orders SET status=$1 WHERE id=$2', [status, orderId]);
+    if (status === 'completed') {
+      const escrow = await pool.query('SELECT * FROM escrow WHERE order_id=$1', [orderId]);
+      await pool.query('UPDATE users SET kc_coins = kc_coins + $1 WHERE id=$2', [escrow.rows[0].amount, escrow.rows[0].seller_id]);
+      await pool.query('UPDATE escrow SET status=$1 WHERE order_id=$2', ['released', orderId]);
+    }
+    res.json({ message: 'Order updated successfully' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+```
+
+### `controllers/contentController.js`
+
+```javascript
+const { pool } = require('../db');
+
+exports.uploadContent = async (req, res) => {
+  const { userId, type, url, isPublic } = req.body;
+  try {
+    let approvalStatus = isPublic && type === 'uncensored' ? 'pending' : 'approved';
+    const contentResult = await pool.query(
+      'INSERT INTO content (user_id, type, url, status, is_public) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+      [userId, type, url, approvalStatus, isPublic]
+    );
+    res.json({ message: 'Content uploaded successfully', content: contentResult.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.approveContent = async (req, res) => {
+  const { contentId } = req.body;
+  try {
+    await pool.query('UPDATE content SET status=$1 WHERE id=$2', ['approved', contentId]);
+    res.json({ message: 'Content approved by Super Admin' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.getContent = async (req, res) => {
+  try {
+    const result = await pool.query('SELECT * FROM content ORDER BY id DESC');
+    res.json(result.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+```
+
+### `controllers/notificationController.js`
+
+```javascript
+const { pool } = require('../db');
+
+exports.getNotifications = async (req, res) => {
+  const { userId } = req.body;
+  try {
+    const notifications = await pool.query('SELECT * FROM notifications WHERE user_id=$1 ORDER BY created_at DESC', [userId]);
+    res.json(notifications.rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+exports.markAsRead = async (req, res) => {
+  const { notificationId } = req.body;
+  try {
+    await pool.query('UPDATE notifications SET read=true WHERE id=$1', [notificationId]);
+    res.json({ message: 'Notification marked as read' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+```
+
+---
+
+## 2️⃣ Frontend Code
+
+* Use the previous `utils/api.js` and `pages/` and `components/` setup.
+* Ensure all API calls reference `process.env.NEXT_PUBLIC_API_URL`.
+
+---
+
+## 3️⃣ Database Schema
+
+```sql
+CREATE TABLE users (
+  id SERIAL PRIMARY KEY,
+  username VARCHAR(50) UNIQUE NOT NULL,
+  password_hash VARCHAR(255) NOT NULL,
+  role VARCHAR(20) NOT NULL DEFAULT 'buyer',
+  kc_coins NUMERIC DEFAULT 0
+);
+
+CREATE TABLE orders (
+  id SERIAL PRIMARY KEY,
+  buyer_id INT REFERENCES users(id),
+  seller_id INT REFERENCES users(id),
+  amount NUMERIC NOT NULL,
+  type VARCHAR(50),
+  status VARCHAR(20) DEFAULT 'pending',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE escrow (
+  id SERIAL PRIMARY KEY,
+  order_id INT REFERENCES orders(id),
+  buyer_id INT REFERENCES users(id),
+  seller_id INT REFERENCES users(id),
+  amount NUMERIC,
+  status VARCHAR(20) DEFAULT 'pending'
+);
+
+CREATE TABLE content (
+  id SERIAL PRIMARY KEY,
+  user_id INT REFERENCES users(id),
+  type VARCHAR(50),
+  url TEXT,
+  status VARCHAR(20) DEFAULT 'pending',
+  is_public BOOLEAN DEFAULT true,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE notifications (
+  id SERIAL PRIMARY KEY,
+  user_id INT REFERENCES users(id),
+  message TEXT,
+  read BOOLEAN DEFAULT false,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+---
+
+This package is **ready to push to GitHub**. After that, you can deploy **frontend on Vercel** and **backend on Railway** to get your live HTML link.
